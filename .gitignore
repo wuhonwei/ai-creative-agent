@@ -12,6 +12,7 @@ backend/videos/
 
 # 环境变量（含密钥）
 backend/.env
+backend/logs/
 
 # 前端
 frontend/node_modules/

@@ -3,6 +3,7 @@ import json
 import logging
 import re
 from datetime import datetime
+from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlmodel import Session, select
@@ -22,6 +23,13 @@ from app.services.generation import _extract_json
 
 router = APIRouter(prefix="/api", tags=["projects"])
 logger = logging.getLogger(__name__)
+_log_path = Path(__file__).resolve().parents[2] / "logs" / "synopsis.log"
+_log_path.parent.mkdir(exist_ok=True)
+if not any(getattr(handler, "baseFilename", "") == str(_log_path) for handler in logger.handlers):
+    _file_handler = logging.FileHandler(_log_path, encoding="utf-8")
+    _file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(_file_handler)
+    logger.setLevel(logging.INFO)
 
 
 # ---------------- Projects ----------------
@@ -226,10 +234,33 @@ _SPEECH_RE = re.compile(
 )
 
 
+_PROSE_RE = re.compile(
+    r"觉得|心想|心中|倒在|化作|化为光|抱起|抱住|握住|握紧|低声|轻声|没有回答|"
+    r"久久|眼眶|泪水|点了点头|摇了摇头|叹了口气|笑了笑|望着|看着她|看着他|一脚踩"
+)
+
+
 def _too_scenic(text: str) -> bool:
     if _SPEECH_RE.search(text):
         return True
     return sum(text.count(ch) for ch in "“”「」\"") >= 2
+
+
+def _prose_hits(text: str) -> int:
+    return len(_PROSE_RE.findall(text or ""))
+
+
+def _reads_like_novel(text: str) -> bool:
+    """没有引号也会写成正文：觉得、倒在、抱起、低声说、化为光。"""
+    if _too_scenic(text):
+        return True
+    hits = _prose_hits(text)
+    length = len(text or "")
+    if length < 400:
+        return hits >= 1
+    if length < 2000:
+        return hits >= 2
+    return hits >= 4
 
 
 def _strip_quotes(text: str) -> str:
@@ -447,21 +478,46 @@ async def _prefer_long_enough(text: str, score_json: str, source: str, dianwen: 
     return text, score_json
 
 
+def _prefer_chunk(first: str, second: str, floor: int) -> str:
+    """优先留下不像正文、并且写够字数的那一版。"""
+    if len((second or "").strip()) < 20:
+        return first
+
+    def rank(text: str) -> tuple[int, int, int, int]:
+        return (
+            1 if _reads_like_novel(text) else 0,
+            _prose_hits(text),
+            1 if len(text) < floor else 0,
+            -len(text),
+        )
+
+    return second if rank(second) < rank(first) else first
+
+
 async def _until_spare(text: str, dianwen: str) -> tuple[str, str]:
-    """整理到 8000–10000 字，并且啰嗦分不超过 2。先按段改写，不再先整篇重写一遍。"""
-    if _length_ok(text) and not _too_scenic(text):
+    """整理到 8000–10000 字，并且啰嗦分不超过 2。正文句式先换成决定和信息差。"""
+    if _length_ok(text) and not _reads_like_novel(text):
         score_json = await _score_synopsis(text, dianwen)
         if _verbosity_of(score_json) <= VERBOSITY_MAX:
             return text, score_json
-    rewritten = await _rewrite_keeping_length(text)
+        logger.info(
+            "[synopsis] 初稿 %s 字，啰嗦分 %s，按决定句重写",
+            len(text), _verbosity_of(score_json),
+        )
+    else:
+        logger.info(
+            "[synopsis] 初稿 %s 字，正文痕迹 %s，按决定句重写",
+            len((text or "").strip()), _prose_hits(text),
+        )
+    rewritten = await _rewrite_keeping_length(text, harder=True)
     score_json = await _score_synopsis(rewritten, dianwen)
     if _accepted(rewritten, score_json):
         return rewritten, score_json
     logger.info(
-        "[synopsis] 第一轮 %s 字，啰嗦分 %s，再压一轮",
-        len(rewritten), _verbosity_of(score_json),
+        "[synopsis] 第一轮 %s 字，啰嗦分 %s，正文痕迹 %s，再压一轮",
+        len(rewritten), _verbosity_of(score_json), _prose_hits(rewritten),
     )
-    rewritten = await _rewrite_keeping_length(rewritten or text)
+    rewritten = await _rewrite_keeping_length(rewritten or text, harder=True)
     score_json = await _score_synopsis(rewritten, dianwen)
     return rewritten, score_json
 
@@ -482,20 +538,21 @@ def _accepted(text: str, score_json: str) -> bool:
     return _length_ok(text) and _verbosity_of(score_json) <= VERBOSITY_MAX
 
 
-async def _rewrite_chunk(chunk: str, floor: int, ceiling: int, harder: bool = False) -> str:
-    messages = prompts.build_synopsis_chunk_prompt(chunk, floor, ceiling, harder)
+async def _rewrite_chunk(
+    chunk: str, floor: int, ceiling: int, harder: bool = False, facts: str = "",
+) -> str:
+    messages = prompts.build_synopsis_chunk_prompt(chunk, floor, ceiling, harder, facts)
     raw = await client.chat(messages, temperature=0.2, max_tokens=8192, extra=_NO_THINKING)
     part = _clean_prose(raw)
     if _too_scenic(part):
         part = _strip_quotes(part)
-    if len(part) < floor:
-        messages = prompts.build_synopsis_chunk_prompt(chunk, floor, ceiling, True)
+    if len(part) < floor or _reads_like_novel(part):
+        messages = prompts.build_synopsis_chunk_prompt(chunk, floor, ceiling, True, facts)
         raw = await client.chat(messages, temperature=0.2, max_tokens=8192, extra=_NO_THINKING)
         retry = _clean_prose(raw)
         if _too_scenic(retry):
             retry = _strip_quotes(retry)
-        if len(retry) > len(part):
-            part = retry
+        part = _prefer_chunk(part, retry, floor)
     return part.strip()
 
 
@@ -511,29 +568,36 @@ async def _balance_to_range(parts: list[str], sources: list[str]) -> str:
             index = min(range(len(parts)), key=lambda i: len(parts[i]))
             floor = len(parts[index]) + gap
             logger.info("[synopsis] 还差 %s 字，补第 %s 段到 %s 字", gap, index + 1, floor)
-            parts[index] = await _rewrite_chunk(sources[index], floor, floor + 220, True)
+            parts[index] = await _rewrite_chunk(
+                parts[index] or sources[index], floor, floor + 220, True,
+                facts=sources[index] if parts[index] else "",
+            )
         else:
             extra = length - prompts.SYNOPSIS_MAX_CHARS + 80
             index = max(range(len(parts)), key=lambda i: len(parts[i]))
             ceiling = max(420, len(parts[index]) - extra)
             floor = max(360, ceiling - 180)
             logger.info("[synopsis] 超出 %s 字，压第 %s 段到 %s 字", extra, index + 1, ceiling)
-            parts[index] = await _rewrite_chunk(sources[index], floor, ceiling, True)
+            parts[index] = await _rewrite_chunk(parts[index] or sources[index], floor, ceiling, True)
     return "\n".join(part.strip() for part in parts if part.strip()).strip()
 
 
-async def _rewrite_keeping_length(source: str) -> str:
+async def _rewrite_keeping_length(source: str, harder: bool = False) -> str:
     """按段改成情节提要，总篇幅仍落在 8000 到 10000 字。"""
     chunks = _synopsis_chunks(source, 1600)
     total = sum(len(chunk) for chunk in chunks) or 1
     aim = 9000
+    force = harder or _reads_like_novel(source)
     parts = []
     for chunk in chunks:
         quota = max(700, int(aim * len(chunk) / total))
         floor = max(560, int(quota * 0.92))
         ceiling = max(floor + 80, int(quota * 1.08))
-        part = await _rewrite_chunk(chunk, floor, ceiling)
-        logger.info("[synopsis] 分段 %s 字改成 %s 字，目标 %s", len(chunk), len(part), floor)
+        part = await _rewrite_chunk(chunk, floor, ceiling, force)
+        logger.info(
+            "[synopsis] 分段 %s 字改成 %s 字，正文痕迹 %s，目标 %s",
+            len(chunk), len(part), _prose_hits(part), floor,
+        )
         parts.append(part or chunk)
     return await _balance_to_range(parts, chunks)
 
