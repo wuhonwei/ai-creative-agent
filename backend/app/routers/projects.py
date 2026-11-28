@@ -284,7 +284,7 @@ async def _restyle_synopsis(text: str) -> str:
     return "\n".join(parts).strip()
 
 
-async def _write_long_synopsis(idea: str, title: str, dianwen: str) -> str:
+async def _write_long_synopsis(idea: str, title: str, dianwen: str, restyle: bool = True) -> str:
     messages = prompts.build_full_synopsis_prompt(idea, title, dianwen)
     raw = await client.chat(
         messages, temperature=0.4, max_tokens=24576, extra=_NO_THINKING,
@@ -305,7 +305,7 @@ async def _write_long_synopsis(idea: str, title: str, dianwen: str) -> str:
         if len(more) < 200:
             break
         text = text.rstrip() + "\n" + more
-    if _too_scenic(text):
+    if restyle and _too_scenic(text):
         text = _strip_quotes(await _restyle_synopsis(text))
     return text.strip()
 
@@ -448,28 +448,26 @@ async def _prefer_long_enough(text: str, score_json: str, source: str, dianwen: 
 
 
 async def _until_spare(text: str, dianwen: str) -> tuple[str, str]:
-    """先压啰嗦分，再按段补回 8000 到 10000 字。两样都要达到。"""
-    source = text if len(text) >= prompts.SYNOPSIS_MIN_CHARS else text
-    score_json = await _score_synopsis(text, dianwen)
-    if _accepted(text, score_json):
-        return text, score_json
-    rewritten = await _rewrite_keeping_length(source if len(source) >= 4000 else text)
-    if len(rewritten) < prompts.SYNOPSIS_MIN_CHARS and len(source) >= prompts.SYNOPSIS_MIN_CHARS:
-        logger.info("[synopsis] 分段后 %s 字，再按原文补一轮", len(rewritten))
-        rewritten = await _rewrite_keeping_length(source)
+    """整理到 8000–10000 字，并且啰嗦分不超过 2。先按段改写，不再先整篇重写一遍。"""
+    if _length_ok(text) and not _too_scenic(text):
+        score_json = await _score_synopsis(text, dianwen)
+        if _verbosity_of(score_json) <= VERBOSITY_MAX:
+            return text, score_json
+    rewritten = await _rewrite_keeping_length(text)
     score_json = await _score_synopsis(rewritten, dianwen)
-    if _verbosity_of(score_json) > VERBOSITY_MAX and len(rewritten) >= 4000:
-        logger.info("[synopsis] 补长后啰嗦分 %s，再压一轮并保住字数", _verbosity_of(score_json))
-        again = await _rewrite_keeping_length(rewritten)
-        if len(again) >= prompts.SYNOPSIS_MIN_CHARS:
-            again_json = await _score_synopsis(again, dianwen)
-            if _verbosity_of(again_json) <= _verbosity_of(score_json):
-                rewritten, score_json = again, again_json
+    if _accepted(rewritten, score_json):
+        return rewritten, score_json
+    logger.info(
+        "[synopsis] 第一轮 %s 字，啰嗦分 %s，再压一轮",
+        len(rewritten), _verbosity_of(score_json),
+    )
+    rewritten = await _rewrite_keeping_length(rewritten or text)
+    score_json = await _score_synopsis(rewritten, dianwen)
     return rewritten, score_json
 
 
 async def _produce_scored_synopsis(idea: str, title: str, dianwen: str) -> tuple[str, str]:
-    text = await _write_long_synopsis(idea, title, dianwen)
+    text = await _write_long_synopsis(idea, title, dianwen, restyle=False)
     if len(text) < 1000:
         return text, ""
     return await _until_spare(text, dianwen)
@@ -501,11 +499,34 @@ async def _rewrite_chunk(chunk: str, floor: int, ceiling: int, harder: bool = Fa
     return part.strip()
 
 
+async def _balance_to_range(parts: list[str], sources: list[str]) -> str:
+    """总字数不在 8000 到 10000 时，只改最短或最长的一段。"""
+    for _ in range(3):
+        text = "\n".join(part.strip() for part in parts if part.strip()).strip()
+        length = len(text)
+        if prompts.SYNOPSIS_MIN_CHARS <= length <= prompts.SYNOPSIS_MAX_CHARS:
+            return text
+        if length < prompts.SYNOPSIS_MIN_CHARS:
+            gap = prompts.SYNOPSIS_MIN_CHARS - length + 180
+            index = min(range(len(parts)), key=lambda i: len(parts[i]))
+            floor = len(parts[index]) + gap
+            logger.info("[synopsis] 还差 %s 字，补第 %s 段到 %s 字", gap, index + 1, floor)
+            parts[index] = await _rewrite_chunk(sources[index], floor, floor + 220, True)
+        else:
+            extra = length - prompts.SYNOPSIS_MAX_CHARS + 80
+            index = max(range(len(parts)), key=lambda i: len(parts[i]))
+            ceiling = max(420, len(parts[index]) - extra)
+            floor = max(360, ceiling - 180)
+            logger.info("[synopsis] 超出 %s 字，压第 %s 段到 %s 字", extra, index + 1, ceiling)
+            parts[index] = await _rewrite_chunk(sources[index], floor, ceiling, True)
+    return "\n".join(part.strip() for part in parts if part.strip()).strip()
+
+
 async def _rewrite_keeping_length(source: str) -> str:
     """按段改成情节提要，总篇幅仍落在 8000 到 10000 字。"""
-    chunks = _synopsis_chunks(source, 1200)
+    chunks = _synopsis_chunks(source, 1600)
     total = sum(len(chunk) for chunk in chunks) or 1
-    aim = min(prompts.SYNOPSIS_MAX_CHARS - 200, max(prompts.SYNOPSIS_MIN_CHARS + 400, 9000))
+    aim = 9000
     parts = []
     for chunk in chunks:
         quota = max(700, int(aim * len(chunk) / total))
@@ -513,8 +534,8 @@ async def _rewrite_keeping_length(source: str) -> str:
         ceiling = max(floor + 80, int(quota * 1.08))
         part = await _rewrite_chunk(chunk, floor, ceiling)
         logger.info("[synopsis] 分段 %s 字改成 %s 字，目标 %s", len(chunk), len(part), floor)
-        parts.append(part)
-    return "\n".join(part for part in parts if part).strip()
+        parts.append(part or chunk)
+    return await _balance_to_range(parts, chunks)
 
 
 def _backup_ready(project: Project, cache_key: str) -> bool:
@@ -616,8 +637,12 @@ async def generate_full_synopsis(project_id: int, body: SynopsisGenerateRequest,
         except client.LLMError as e:
             raise HTTPException(502, str(e)) from e
         if not _accepted(text, score):
-            logger.error("全文概述未达标：%s 字，啰嗦分 %s", len(text), _verbosity_of(score))
-            raise HTTPException(502, "全文概述需要 8000 到 10000 字，并且啰嗦分不超过 2。这次没有同时达到，请再生成一次")
+            verbosity = _verbosity_of(score)
+            logger.error("全文概述未达标：%s 字，啰嗦分 %s", len(text), verbosity)
+            raise HTTPException(
+                502,
+                f"这次是 {len(text)} 字，啰嗦分 {verbosity}。需要同时达到 8000 到 10000 字，并且啰嗦分不超过 2。",
+            )
         project.full_synopsis = text
         project.synopsis_score = score
     project.opening_idea = idea
