@@ -509,15 +509,28 @@ async def _until_spare(text: str, dianwen: str) -> tuple[str, str]:
             "[synopsis] 初稿 %s 字，正文痕迹 %s，按决定句重写",
             len((text or "").strip()), _prose_hits(text),
         )
-    rewritten = await _rewrite_keeping_length(text, harder=True)
+    rewritten = _fit_length(await _rewrite_keeping_length(text, harder=True))
     score_json = await _score_synopsis(rewritten, dianwen)
     if _accepted(rewritten, score_json):
         return rewritten, score_json
+    if _verbosity_of(score_json) <= VERBOSITY_MAX and len(rewritten) > prompts.SYNOPSIS_MAX_CHARS:
+        fitted = _fit_length(rewritten)
+        logger.info(
+            "[synopsis] %s 字裁到 %s 字，啰嗦分 %s 已合格，不再整篇重写",
+            len(rewritten), len(fitted), _verbosity_of(score_json),
+        )
+        try:
+            data = json.loads(score_json)
+            data["mark"] = synopsis_mark(fitted)
+            score_json = json.dumps(data, ensure_ascii=False)
+        except json.JSONDecodeError:
+            pass
+        return fitted, score_json
     logger.info(
         "[synopsis] 第一轮 %s 字，啰嗦分 %s，正文痕迹 %s，再压一轮",
         len(rewritten), _verbosity_of(score_json), _prose_hits(rewritten),
     )
-    rewritten = await _rewrite_keeping_length(rewritten or text, harder=True)
+    rewritten = _fit_length(await _rewrite_keeping_length(rewritten or text, harder=True))
     score_json = await _score_synopsis(rewritten, dianwen)
     return rewritten, score_json
 
@@ -538,6 +551,66 @@ def _accepted(text: str, score_json: str) -> bool:
     return _length_ok(text) and _verbosity_of(score_json) <= VERBOSITY_MAX
 
 
+def _clip_to_ceiling(part: str, ceiling: int, floor: int) -> str:
+    """模型写超上限时，按句裁到上限内，尽量不要裁到下限以下。"""
+    part = (part or "").strip()
+    if ceiling < 1 or len(part) <= ceiling:
+        return part
+    pieces = re.findall(r"[^。！？]+[。！？]?", part)
+    kept: list[str] = []
+    total = 0
+    for piece in pieces:
+        if total >= floor and total + len(piece) > ceiling:
+            break
+        if not kept and len(piece) > ceiling:
+            cut = piece[:ceiling]
+            end = max(cut.rfind("，"), cut.rfind("、"), cut.rfind("；"))
+            kept.append(cut[: end + 1] if end >= 40 else cut)
+            break
+        kept.append(piece)
+        total += len(piece)
+    clipped = "".join(kept).strip()
+    if len(clipped) > ceiling:
+        clipped = clipped[:ceiling]
+        end = max(clipped.rfind("。"), clipped.rfind("！"), clipped.rfind("？"), clipped.rfind("，"))
+        if end >= min(floor, ceiling // 2):
+            clipped = clipped[: end + 1]
+    return clipped or part[:ceiling]
+
+
+def _fit_length(text: str) -> str:
+    """全文超过 10000 字时，删掉结尾之前最长的句子，直到落进范围。"""
+    text = (text or "").strip()
+    limit = prompts.SYNOPSIS_MAX_CHARS
+    floor = prompts.SYNOPSIS_MIN_CHARS
+    if len(text) <= limit:
+        return text
+    pieces = re.findall(r"[^。！？]+[。！？]?", text)
+    while len("".join(pieces)) > limit and len(pieces) > 6:
+        body = "".join(pieces)
+        protect_from = max(0, len(body) - 800)
+        best_i = None
+        best_len = 0
+        cursor = 0
+        for index, piece in enumerate(pieces[:-2]):
+            cursor_end = cursor + len(piece)
+            if index > 0 and cursor_end <= protect_from and len(piece) > best_len:
+                if len(body) - len(piece) >= floor:
+                    best_i = index
+                    best_len = len(piece)
+            cursor = cursor_end
+        if best_i is None:
+            break
+        pieces.pop(best_i)
+    result = "".join(pieces).strip()
+    if len(result) > limit:
+        result = result[:limit]
+        end = max(result.rfind("。"), result.rfind("！"), result.rfind("？"))
+        if end >= floor:
+            result = result[: end + 1]
+    return result
+
+
 async def _rewrite_chunk(
     chunk: str, floor: int, ceiling: int, harder: bool = False, facts: str = "",
 ) -> str:
@@ -553,7 +626,7 @@ async def _rewrite_chunk(
         if _too_scenic(retry):
             retry = _strip_quotes(retry)
         part = _prefer_chunk(part, retry, floor)
-    return part.strip()
+    return _clip_to_ceiling(part, ceiling, floor).strip()
 
 
 async def _balance_to_range(parts: list[str], sources: list[str]) -> str:
@@ -572,14 +645,11 @@ async def _balance_to_range(parts: list[str], sources: list[str]) -> str:
                 parts[index] or sources[index], floor, floor + 220, True,
                 facts=sources[index] if parts[index] else "",
             )
-        else:
-            extra = length - prompts.SYNOPSIS_MAX_CHARS + 80
-            index = max(range(len(parts)), key=lambda i: len(parts[i]))
-            ceiling = max(420, len(parts[index]) - extra)
-            floor = max(360, ceiling - 180)
-            logger.info("[synopsis] 超出 %s 字，压第 %s 段到 %s 字", extra, index + 1, ceiling)
-            parts[index] = await _rewrite_chunk(parts[index] or sources[index], floor, ceiling, True)
-    return "\n".join(part.strip() for part in parts if part.strip()).strip()
+            continue
+        fitted = _fit_length(text)
+        logger.info("[synopsis] 超出 %s 字，裁到 %s 字", length - prompts.SYNOPSIS_MAX_CHARS, len(fitted))
+        return fitted
+    return _fit_length("\n".join(part.strip() for part in parts if part.strip()).strip())
 
 
 async def _rewrite_keeping_length(source: str, harder: bool = False) -> str:
